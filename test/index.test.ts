@@ -1,4 +1,4 @@
-import { act, renderHook } from "@testing-library/react";
+import { act, cleanup, renderHook } from "@testing-library/react";
 import { useEffect, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as lib from "../src/index";
@@ -18,6 +18,7 @@ beforeEach(() => {
   inGame();
 });
 afterEach(() => {
+  cleanup();
   vi.unstubAllGlobals();
   inBrowser();
 });

@@ -32,7 +32,155 @@ export interface FetchNuiOptions<T = unknown> {
   mockData?: T;
   mockDelay?: number;
   signal?: AbortSignal;
+  /** In game: give up after this many ms and reject with NuiTimeoutError (no limit by default) */
+  timeout?: number;
 }
+
+/**
+ * Typed contract, opt-in: augment these from your page.
+ * @example
+ * declare module "fivem-nui-react" {
+ *   interface NuiMessages { open: { items: Item[] }; close: void }
+ *   interface NuiCallbacks { buy: { data: { id: number }; reply: { ok: boolean } } }
+ * }
+ * Once one has keys, the calls that use it accept only those names and type their data and reply:
+ * NuiMessages: useNuiEvent, onNuiEvent, emitNuiEvent. NuiCallbacks: fetchNui, sendNui, fetchNuiRetry, registerMock.
+ */
+// eslint-disable-next-line @typescript-eslint/no-empty-object-type
+export interface NuiMessages {}
+// eslint-disable-next-line @typescript-eslint/no-empty-object-type
+export interface NuiCallbacks {}
+
+type MessageName = keyof NuiMessages & string;
+type CallbackName = keyof NuiCallbacks & string;
+/** Any string while the contract is empty, nothing once it has keys */
+type FreeName<M> = [keyof M] extends [never] ? string : never;
+type CallbackData<K extends CallbackName> = NuiCallbacks[K] extends { data: infer D } ? D : undefined;
+type CallbackReply<K extends CallbackName> = NuiCallbacks[K] extends { reply: infer R } ? R : unknown;
+
+/** fetchNui gave up after its `timeout` */
+export class NuiTimeoutError extends Error {
+  constructor(eventName: string, ms: number) {
+    super(`NUI request timed out: ${eventName} (${ms} ms)`);
+    this.name = "NuiTimeoutError";
+  }
+}
+
+// One window listener serves every useNuiEvent; emitNuiEvent hands a message to the same listeners
+type Listener = (data: unknown) => void;
+const listeners = new Map<string, Set<Listener>>();
+
+function deliver(action: string, data: unknown) {
+  const set = listeners.get(action);
+  if (!set) return;
+  // a copy: a handler may unsubscribe while this runs; one stopped by an earlier handler is skipped
+  for (const listener of [...set]) {
+    if (!set.has(listener)) continue;
+    try {
+      listener(data);
+    } catch (error) {
+      // one failing handler must not stop the others
+      reportError(error);
+    }
+  }
+}
+
+function onWindowMessage(event: MessageEvent<unknown>) {
+  const message = event.data;
+  // other code (devtools, another frame) may post anything, null included
+  if (typeof message !== "object" || message === null) return;
+  const { action, data } = message as Partial<NuiMessageEvent>;
+  if (typeof action === "string") deliver(action, data);
+}
+
+function subscribe(action: string, listener: Listener): () => void {
+  if (listeners.size === 0) window.addEventListener("message", onWindowMessage);
+  let set = listeners.get(action);
+  if (!set) {
+    set = new Set();
+    listeners.set(action, set);
+  }
+  set.add(listener);
+  let active = true;
+  // safe to call twice: a later subscriber of the action has its own set, which this must not delete
+  return () => {
+    if (!active) return;
+    active = false;
+    set.delete(listener);
+    if (set.size === 0 && listeners.get(action) === set) listeners.delete(action);
+    if (listeners.size === 0) window.removeEventListener("message", onWindowMessage);
+  };
+}
+
+/**
+ * Listens to a NUI message outside React (a store, a module); returns the function that stops it.
+ * Hears what useNuiEvent hears: Lua's messages and emitNuiEvent.
+ */
+export function onNuiEvent<K extends MessageName>(action: K, handler: NuiEventHandler<NuiMessages[K]>): () => void;
+export function onNuiEvent<T = unknown>(action: FreeName<NuiMessages>, handler: NuiEventHandler<T>): () => void;
+export function onNuiEvent(action: string, handler: NuiEventHandler<unknown>): () => void {
+  return subscribe(action, handler);
+}
+
+/**
+ * Delivers a message to this page's useNuiEvent and onNuiEvent handlers right away, as if Lua had sent it with SendNUIMessage.
+ * For browser mocks and tests.
+ */
+export function emitNuiEvent<K extends MessageName>(
+  action: K,
+  ...data: NuiMessages[K] extends void ? [data?: NuiMessages[K]] : [data: NuiMessages[K]]
+): void;
+export function emitNuiEvent(action: FreeName<NuiMessages>, data?: unknown): void;
+export function emitNuiEvent(action: string, data?: unknown): void {
+  deliver(action, data);
+}
+
+// Browser mocks of NUI callbacks
+type MockHandler = (data: any) => unknown;
+const mocks = new Map<string, MockHandler>();
+const mockDefaults: { delay: number; reply?: (eventName: string, data: unknown) => unknown } = { delay: 500 };
+
+/**
+ * Answers a NUI callback in the browser (isEnvBrowser) the way Lua's cb would; in game it is never called.
+ * A call's own `mockData` wins over it. Returns a function that removes it.
+ */
+export function registerMock<K extends CallbackName>(
+  eventName: K,
+  handler: (data: CallbackData<K>) => CallbackReply<K> | Promise<CallbackReply<K>>,
+): () => void;
+export function registerMock(eventName: FreeName<NuiCallbacks>, handler: MockHandler): () => void;
+export function registerMock(eventName: string, handler: MockHandler): () => void {
+  mocks.set(eventName, handler);
+  return () => {
+    if (mocks.get(eventName) === handler) mocks.delete(eventName);
+  };
+}
+
+/**
+ * Browser mock settings: `delay` before a mock answers (default 500 ms, a call's `mockDelay` wins), and `reply`
+ * for callbacks that have no mock (by default they answer null at once)
+ */
+export function setMockDefaults(defaults: {
+  delay?: number;
+  reply?: (eventName: string, data: unknown) => unknown;
+}): void {
+  if (defaults.delay !== undefined) mockDefaults.delay = defaults.delay;
+  if ("reply" in defaults) mockDefaults.reply = defaults.reply;
+}
+
+/** Waits ms; with a signal, an abort ends the wait with the signal's reason */
+const sleep = (ms: number, signal?: AbortSignal) =>
+  new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", stop);
+      resolve();
+    }, ms);
+    const stop = () => {
+      clearTimeout(timer);
+      reject(signal!.reason);
+    };
+    signal?.addEventListener("abort", stop, { once: true });
+  });
 
 /**
  * Checks if running in browser debug mode
@@ -51,6 +199,16 @@ export function isEnvBrowser(): boolean {
  *   setVisible(data.visible);
  * }, { mockData: { visible: true }, mockDelay: 1000 });
  */
+export function useNuiEvent<K extends MessageName>(
+  action: K,
+  handler: NuiEventHandler<NuiMessages[K]>,
+  options?: UseNuiEventOptions<NuiMessages[K]>,
+): void;
+export function useNuiEvent<T = unknown>(
+  action: FreeName<NuiMessages>,
+  handler: NuiEventHandler<T>,
+  options?: UseNuiEventOptions<T>,
+): void;
 export function useNuiEvent<T = unknown>(
   action: string,
   handler: NuiEventHandler<T>,
@@ -67,13 +225,7 @@ export function useNuiEvent<T = unknown>(
 
   useEffect(() => {
     // Window messages are heard in the browser too, so a mock can post what the game would send
-    const eventListener = (event: MessageEvent<unknown>) => {
-      const message = event.data;
-      // other code (devtools, another frame) may post anything, null included
-      if (typeof message !== "object" || message === null) return;
-      if ((message as NuiMessageEvent<T>).action === action) savedHandler.current((message as NuiMessageEvent<T>).data);
-    };
-    window.addEventListener("message", eventListener);
+    const unsubscribe = subscribe(action, (data) => savedHandler.current(data as T));
 
     // mockData is fired once per mount: an inline object is a new value on every render
     const mock = savedOptions.current;
@@ -83,7 +235,7 @@ export function useNuiEvent<T = unknown>(
         : undefined;
 
     return () => {
-      window.removeEventListener("message", eventListener);
+      unsubscribe();
       clearTimeout(timeout);
     };
   }, [action]);
@@ -101,33 +253,73 @@ export function useNuiEvent<T = unknown>(
  *   mockDelay: 500
  * });
  */
-export async function fetchNui<T = unknown, D = unknown>(
-  eventName: string,
+export function fetchNui<K extends CallbackName>(
+  eventName: K,
+  data?: CallbackData<K>,
+  options?: FetchNuiOptions<CallbackReply<K>>,
+): Promise<CallbackReply<K>>;
+export function fetchNui<T = unknown, D = unknown>(
+  eventName: FreeName<NuiCallbacks>,
   data?: D,
   options?: FetchNuiOptions<T>,
-): Promise<T> {
+): Promise<T>;
+export function fetchNui(eventName: string, data?: unknown, options?: FetchNuiOptions<unknown>): Promise<unknown> {
+  return request(eventName, data, options);
+}
+
+// fetchNui without the contract's name check, for this library's own calls
+async function request<T>(eventName: string, data: unknown, options?: FetchNuiOptions<T>): Promise<T> {
   if (isEnvBrowser()) {
-    if (options?.mockData === undefined) return Promise.resolve(null as T);
+    const mock = mocks.get(eventName);
+    const reply = mockDefaults.reply;
+    if (options?.mockData === undefined && !mock && !reply) return null as T;
 
-    const delay = options.mockDelay ?? 500;
-    await new Promise((resolve) => setTimeout(resolve, delay));
-    return options.mockData as T;
+    await sleep(options?.mockDelay ?? mockDefaults.delay);
+    if (options?.mockData !== undefined) return options.mockData as T;
+    return (await (mock ? mock(data) : reply!(eventName, data))) as T;
   }
 
-  const response = await fetch(`https://${getResourceName()}/${eventName}`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json; charset=UTF-8",
-    },
-    body: JSON.stringify(data ?? {}),
-    signal: options?.signal,
-  });
-
-  if (!response.ok) {
-    throw new Error(`NUI request failed: ${eventName} (${response.status})`);
+  // a timeout aborts the request through its own controller, which also follows the caller's signal
+  const outer = options?.signal;
+  const ms = options?.timeout;
+  const controller = ms === undefined ? undefined : new AbortController();
+  const follow = () => controller?.abort(outer?.reason);
+  if (controller && outer) {
+    if (outer.aborted) follow();
+    else outer.addEventListener("abort", follow, { once: true });
   }
+  let timedOut = false;
+  const timer =
+    controller && ms !== undefined
+      ? setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, ms)
+      : undefined;
 
-  const text = await response.text();
+  let text: string;
+  try {
+    const response = await fetch(`https://${getResourceName()}/${eventName}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json; charset=UTF-8",
+      },
+      body: JSON.stringify(data ?? {}),
+      signal: controller?.signal ?? outer,
+    });
+
+    if (!response.ok) {
+      throw new Error(`NUI request failed: ${eventName} (${response.status})`);
+    }
+
+    text = await response.text();
+  } catch (error) {
+    if (timedOut) throw new NuiTimeoutError(eventName, ms!);
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    outer?.removeEventListener("abort", follow);
+  }
 
   if (!text || text.length === 0) {
     return null as T;
@@ -138,6 +330,56 @@ export async function fetchNui<T = unknown, D = unknown>(
   } catch {
     return null as T;
   }
+}
+
+/** Calls a NUI callback without waiting for or reporting its reply; a failed request is dropped */
+export function sendNui<K extends CallbackName>(eventName: K, data?: CallbackData<K>): void;
+export function sendNui(eventName: FreeName<NuiCallbacks>, data?: unknown): void;
+export function sendNui(eventName: string, data?: unknown): void {
+  request(eventName, data).catch(() => {});
+}
+
+export interface FetchNuiRetryOptions {
+  /** ms between attempts (default 500) */
+  interval?: number;
+  /** attempts before rejecting with the last error (default 40) */
+  attempts?: number;
+  /** ms each attempt may wait for Lua's reply; unset = wait for it (a slow callback then runs once, not per attempt) */
+  timeout?: number;
+  signal?: AbortSignal;
+}
+
+/**
+ * Calls a NUI callback until it answers: for the page's first call (`uiLoaded`), which can reach Lua before the
+ * client script has registered the callback. A rejected attempt (or one past `timeout`) is repeated.
+ */
+export function fetchNuiRetry<K extends CallbackName>(
+  eventName: K,
+  data?: CallbackData<K>,
+  options?: FetchNuiRetryOptions,
+): Promise<CallbackReply<K>>;
+export function fetchNuiRetry<T = unknown, D = unknown>(
+  eventName: FreeName<NuiCallbacks>,
+  data?: D,
+  options?: FetchNuiRetryOptions,
+): Promise<T>;
+export async function fetchNuiRetry(eventName: string, data?: unknown, options?: FetchNuiRetryOptions): Promise<unknown> {
+  const interval = options?.interval ?? 500;
+  const wanted = options?.attempts ?? 40;
+  const attempts = Number.isNaN(wanted) ? 40 : Math.max(1, wanted);
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    options?.signal?.throwIfAborted();
+    const started = Date.now();
+    try {
+      return await request(eventName, data, { timeout: options?.timeout, signal: options?.signal });
+    } catch (error) {
+      if (options?.signal?.aborted) throw error;
+      lastError = error;
+    }
+    if (attempt < attempts) await sleep(Math.max(0, interval - (Date.now() - started)), options?.signal);
+  }
+  throw lastError;
 }
 
 export interface UseNuiCallbackOptions<T = unknown> {
@@ -212,7 +454,7 @@ export function useNuiCallback<T = unknown, D = unknown>(
       }
 
       try {
-        const result = await fetchNui<T, D>(eventName, data, optionsRef.current);
+        const result = await request<T>(eventName, data, optionsRef.current);
         if (owns()) {
           callbackRef.current(result);
           setState({ loading: false, error: null });
@@ -290,21 +532,8 @@ export function useSendNui<D = unknown>(
       }
 
       try {
-        if (isEnvBrowser()) {
-          const delay = optionsRef.current?.mockDelay ?? 500;
-          await new Promise((resolve) => setTimeout(resolve, delay));
-        } else {
-          const response = await fetch(`https://${getResourceName()}/${eventName}`, {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json; charset=UTF-8",
-            },
-            body: JSON.stringify(data ?? {}),
-          });
-          if (!response.ok) {
-            throw new Error(`NUI request failed: ${eventName} (${response.status})`);
-          }
-        }
+        // a registered mock answers in the browser, after the call's mockDelay
+        await request(eventName, data, { mockDelay: optionsRef.current?.mockDelay });
         if (owns()) {
           setState({ loading: false, error: null });
         }

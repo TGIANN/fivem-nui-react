@@ -24,6 +24,10 @@ const [fetch, { loading, error }] = useNuiCallback("eventName", (data) => {});
 
 // Send data without expecting response
 const [send, { loading, error }] = useSendNui("eventName");
+sendNui("eventName", { payload });
+
+// Keep calling until Lua has registered the callback (the page's first call)
+await fetchNuiRetry("uiLoaded");
 
 // Check if running in browser (debug mode)
 if (isEnvBrowser())
@@ -138,7 +142,7 @@ end)
 
 ### useNuiCallback
 
-Hook for NUI requests with loading/error states. Calls the callback with response data. The returned function keeps its identity across renders (inline `callback` and `options` are fine), so it can be an effect dependency.
+Hook for NUI requests with loading/error states. Calls the callback with response data. The returned function keeps its identity across renders (inline `callback` and `options` are fine), so it can be an effect dependency. No request is cancelled: when calls overlap, the latest one sets `loading` / `error` and runs the callback, an earlier one only settles its own promise.
 
 ```tsx
 useNuiCallback<T, D>(
@@ -186,7 +190,7 @@ end)
 
 ### useSendNui
 
-Hook for sending data to FiveM client without expecting a response. Every send is delivered: a later send or the component unmounting does not cancel an earlier one. An HTTP error (for example a callback Lua never registered) rejects the promise and sets `error`.
+Hook for sending data to FiveM client without expecting a response. Every send is delivered: a later send or the component unmounting does not cancel an earlier one. An HTTP error (for example a callback Lua never registered) rejects the promise and, for the latest send, sets `error`. The latest send owns `loading`, so an earlier one that never answers cannot keep it true.
 
 ```tsx
 useSendNui<D>(
@@ -221,6 +225,65 @@ RegisterNUICallback("closeUI", function(data, cb)
   SetNuiFocus(false, false)
   cb("ok")
 end)
+```
+
+---
+
+### sendNui
+
+Calls a NUI callback and forgets it: no reply, a failed request is dropped.
+
+```tsx
+import { sendNui } from "fivem-nui-react";
+
+sendNui("setVolume", { value: 0.5 });
+```
+
+---
+
+### fetchNuiRetry
+
+The page's first call can reach Lua before the client script has registered the callback. `fetchNuiRetry` repeats a rejected call every `interval` ms until Lua answers, up to `attempts` times, then rejects with the last error.
+
+```tsx
+fetchNuiRetry<T, D>(
+  eventName: string,
+  data?: D,
+  options?: { interval?: number; attempts?: number; timeout?: number; signal?: AbortSignal }
+): Promise<T>
+```
+
+| Option     | Description                                                                 | Default |
+| ---------- | --------------------------------------------------------------------------- | ------- |
+| `interval` | ms between attempts                                                         | 500     |
+| `attempts` | attempts before giving up                                                   | 40      |
+| `timeout`  | ms an attempt may wait for the reply before it counts as failed             | -       |
+| `signal`   | stops the retries                                                           | -       |
+
+Without `timeout` an attempt waits for Lua's reply, so a callback that takes a while to `cb` runs once. With it, a slow callback can run once per attempt: keep the Lua side safe to repeat.
+
+```tsx
+useEffect(() => {
+  const controller = new AbortController();
+  fetchNuiRetry("uiLoaded", undefined, { signal: controller.signal }).catch(() => {});
+  return () => controller.abort();
+}, []);
+```
+
+---
+
+### Timeouts
+
+`fetchNui` waits for Lua's `cb` as long as it takes. Give it `timeout` to stop waiting: the request is aborted and the promise rejects with `NuiTimeoutError`.
+
+```tsx
+import { fetchNui, NuiTimeoutError } from "fivem-nui-react";
+
+try {
+  const data = await fetchNui("getData", {}, { timeout: 5000 });
+} catch (error) {
+  if (error instanceof NuiTimeoutError) showRetryButton();
+}
 ```
 
 ---
@@ -265,7 +328,26 @@ When `isEnvBrowser()` is `true`:
 - `useNuiEvent` also hears `window.postMessage({ action, data })`, so a mock can send what Lua would send
 - `fetchNui` returns `mockData` after delay
 - `useNuiCallback` calls callback with `mockData` after delay
-- `useSendNui` simulates delay only
+- `useSendNui` runs a mock registered with `registerMock` after its delay; without one it resolves at once
+
+### Mocks
+
+For a page that runs in a normal browser (vite dev, a website demo), answer callbacks and send messages the way Lua would:
+
+```tsx
+import { emitNuiEvent, isEnvBrowser, registerMock, setMockDefaults } from "fivem-nui-react";
+
+if (isEnvBrowser()) {
+  setMockDefaults({ delay: 60, reply: () => ({ ok: true }) }); // callbacks without a mock answer { ok: true }
+  registerMock("buy", async ({ id }) => ({ ok: id > 0 }));
+  emitNuiEvent("open", { items: [] }); // reaches useNuiEvent("open") at once
+}
+```
+
+- `registerMock(name, handler)` answers `fetchNui`, `useNuiCallback`, `useSendNui`, `sendNui` and `fetchNuiRetry` in the browser with what `handler(data)` returns (or resolves). A call's own `mockData` wins. It returns a function that removes the mock. In game it is never called.
+- `setMockDefaults({ delay, reply })`: the delay before a mock answers (default 500 ms; a call's `mockDelay` wins) and the answer of a callback with no mock (default: `null` at once).
+- `emitNuiEvent(action, data)` hands a message to the page's `useNuiEvent` / `onNuiEvent` handlers right away, as `SendNUIMessage` would. A mock can also `window.postMessage({ action, data })`.
+- `onNuiEvent(action, handler)` listens outside React (a store, a module) and returns the function that stops it.
 
 ---
 
@@ -294,6 +376,33 @@ const [fetchPlayer, { loading }] = useNuiCallback<PlayerData, PlayerRequest>(
   (data) => console.log(data.name),
 );
 ```
+
+### Typed contract
+
+Name the messages Lua sends and the callbacks the page calls once, and the calls check names, data and replies:
+
+```ts
+// src/types/nui.ts
+declare module "fivem-nui-react" {
+  interface NuiMessages {
+    open: { items: Item[] };
+    close: void;
+  }
+  interface NuiCallbacks {
+    buy: { data: { id: number }; reply: { ok: boolean } };
+  }
+}
+```
+
+```tsx
+useNuiEvent("open", (data) => setItems(data.items)); // data: { items: Item[] }
+const { ok } = await fetchNui("buy", { id: 1 }); // reply: { ok: boolean }
+fetchNui("sell", {}); // error: not in NuiCallbacks
+```
+
+The file must be a module (have an `import` or `export`), otherwise the `declare module` replaces the package's types instead of adding to them.
+
+`NuiMessages` types `useNuiEvent`, `onNuiEvent` and `emitNuiEvent`; `NuiCallbacks` types `fetchNui`, `sendNui`, `fetchNuiRetry` and `registerMock`. Each is opt-in: while one is empty its calls take any name and explicit type arguments, as above. Once it has keys, only its names are accepted.
 
 ## Note
 
