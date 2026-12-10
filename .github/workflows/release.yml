@@ -1,0 +1,43 @@
+# release-please reads the Conventional Commits pushed to main (feat:, fix:, ...) and keeps a release pull request
+# open with the next version in package.json and CHANGELOG.md. Merging it tags vX.Y.Z, publishes the GitHub release
+# and sends the package to npm through Trusted Publishing (OIDC): the npm package trusts this repository and this
+# workflow file, so no token is stored.
+name: release
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  release-please:
+    runs-on: ubuntu-latest
+    outputs:
+      created: ${{ steps.rp.outputs.release_created }}
+    steps:
+      - id: rp
+        uses: googleapis/release-please-action@v5
+        with:
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
+  publish:
+    needs: release-please
+    if: needs.release-please.outputs.created == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      # Trusted Publishing needs npm 11.5.1 or newer (Node 24 ships it)
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+      - run: npm ci
+      - run: npm run build
+      - run: npm publish --access public
