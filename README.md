@@ -8,6 +8,8 @@ React hooks and utilities for FiveM NUI development.
 npm install fivem-nui-react
 ```
 
+Needs React 18 or newer.
+
 ## Features
 
 ```tsx
@@ -136,7 +138,7 @@ end)
 
 ### useNuiCallback
 
-Hook for NUI requests with loading/error states. Calls the callback with response data.
+Hook for NUI requests with loading/error states. Calls the callback with response data. The returned function keeps its identity across renders (inline `callback` and `options` are fine), so it can be an effect dependency.
 
 ```tsx
 useNuiCallback<T, D>(
@@ -184,7 +186,7 @@ end)
 
 ### useSendNui
 
-Hook for sending data to FiveM client without expecting a response.
+Hook for sending data to FiveM client without expecting a response. Every send is delivered: a later send or the component unmounting does not cancel an earlier one. An HTTP error (for example a callback Lua never registered) rejects the promise and sets `error`.
 
 ```tsx
 useSendNui<D>(
@@ -259,7 +261,8 @@ All hooks support mock data for testing in browser without FiveM:
 
 When `isEnvBrowser()` is `true`:
 
-- `useNuiEvent` triggers handler with `mockData` after delay
+- `useNuiEvent` triggers handler with `mockData` after delay, once per mount
+- `useNuiEvent` also hears `window.postMessage({ action, data })`, so a mock can send what Lua would send
 - `fetchNui` returns `mockData` after delay
 - `useNuiCallback` calls callback with `mockData` after delay
 - `useSendNui` simulates delay only

@@ -57,34 +57,36 @@ export function useNuiEvent<T = unknown>(
   options?: UseNuiEventOptions<T>,
 ): void {
   const savedHandler = useRef<NuiEventHandler<T>>(handler);
+  const savedOptions = useRef(options);
 
+  // before the effect below: it reads both on mount
   useEffect(() => {
     savedHandler.current = handler;
-  }, [handler]);
+    savedOptions.current = options;
+  });
 
   useEffect(() => {
-    if (isEnvBrowser()) {
-      if (options?.mockData === undefined) return;
-
-      const delay = options.mockDelay ?? 500;
-      const timeout = setTimeout(
-        () => savedHandler.current(options.mockData as T),
-        delay,
-      );
-
-      return () => clearTimeout(timeout);
-    }
-
-    const eventListener = (event: MessageEvent<NuiMessageEvent<T>>) => {
-      const { action: eventAction, data } = event.data;
-
-      if (eventAction === action) savedHandler.current(data);
+    // Window messages are heard in the browser too, so a mock can post what the game would send
+    const eventListener = (event: MessageEvent<unknown>) => {
+      const message = event.data;
+      // other code (devtools, another frame) may post anything, null included
+      if (typeof message !== "object" || message === null) return;
+      if ((message as NuiMessageEvent<T>).action === action) savedHandler.current((message as NuiMessageEvent<T>).data);
     };
-
     window.addEventListener("message", eventListener);
 
-    return () => window.removeEventListener("message", eventListener);
-  }, [action, options?.mockData, options?.mockDelay]);
+    // mockData is fired once per mount: an inline object is a new value on every render
+    const mock = savedOptions.current;
+    const timeout =
+      isEnvBrowser() && mock?.mockData !== undefined
+        ? setTimeout(() => savedHandler.current(mock.mockData as T), mock.mockDelay ?? 500)
+        : undefined;
+
+    return () => {
+      window.removeEventListener("message", eventListener);
+      clearTimeout(timeout);
+    };
+  }, [action]);
 }
 
 /**
@@ -182,12 +184,15 @@ export function useNuiCallback<T = unknown, D = unknown>(
   });
 
   const callbackRef = useRef(callback);
+  const optionsRef = useRef(options);
   const mountedRef = useRef(true);
   const abortControllerRef = useRef<AbortController | null>(null);
 
+  // an inline callback or options object is a new value on every render: the returned function must not change with it
   useEffect(() => {
     callbackRef.current = callback;
-  }, [callback]);
+    optionsRef.current = options;
+  });
 
   useEffect(() => {
     mountedRef.current = true;
@@ -209,7 +214,7 @@ export function useNuiCallback<T = unknown, D = unknown>(
 
       try {
         const result = await fetchNui<T, D>(eventName, data, {
-          ...options,
+          ...optionsRef.current,
           signal: controller.signal,
         });
 
@@ -229,7 +234,7 @@ export function useNuiCallback<T = unknown, D = unknown>(
         throw error;
       }
     },
-    [eventName, options],
+    [eventName],
   );
 
   return [fetch, state];
@@ -268,53 +273,58 @@ export function useSendNui<D = unknown>(
   });
 
   const mountedRef = useRef(true);
-  const abortControllerRef = useRef<AbortController | null>(null);
+  const pendingRef = useRef(0);
+  const optionsRef = useRef(options);
+
+  useEffect(() => {
+    optionsRef.current = options;
+  });
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      abortControllerRef.current?.abort();
     };
   }, []);
 
+  // Every send is delivered: none is aborted by a later send or by unmounting ("close", then the UI unmounts)
   const send = useCallback(
     async (data?: D): Promise<void> => {
-      abortControllerRef.current?.abort();
-      const controller = new AbortController();
-      abortControllerRef.current = controller;
-
+      pendingRef.current += 1;
       if (mountedRef.current) {
         setState({ loading: true, error: null });
       }
 
       try {
         if (isEnvBrowser()) {
-          const delay = options?.mockDelay ?? 500;
+          const delay = optionsRef.current?.mockDelay ?? 500;
           await new Promise((resolve) => setTimeout(resolve, delay));
         } else {
-          await fetch(`https://${getResourceName()}/${eventName}`, {
+          const response = await fetch(`https://${getResourceName()}/${eventName}`, {
             method: "POST",
             headers: {
               "Content-Type": "application/json; charset=UTF-8",
             },
             body: JSON.stringify(data ?? {}),
-            signal: controller.signal,
           });
+          if (!response.ok) {
+            throw new Error(`NUI request failed: ${eventName} (${response.status})`);
+          }
         }
-        if (!controller.signal.aborted && mountedRef.current) {
-          setState({ loading: false, error: null });
+        pendingRef.current -= 1;
+        if (mountedRef.current) {
+          setState({ loading: pendingRef.current > 0, error: null });
         }
       } catch (err) {
-        if (controller.signal.aborted) return;
+        pendingRef.current -= 1;
         const error = err instanceof Error ? err : new Error(String(err));
         if (mountedRef.current) {
-          setState({ loading: false, error });
+          setState({ loading: pendingRef.current > 0, error });
         }
         throw error;
       }
     },
-    [eventName, options],
+    [eventName],
   );
 
   return [send, state];
