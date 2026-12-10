@@ -170,6 +170,45 @@ describe("useNuiCallback", () => {
   });
 });
 
+describe("useNuiCallback delivery", () => {
+  it("aborts nothing: a second call and unmounting leave earlier requests running", async () => {
+    const signals: (AbortSignal | undefined)[] = [];
+    vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {
+      signals.push(init.signal ?? undefined);
+      await new Promise((r) => setTimeout(r, 10));
+      return reply(200, '"done"');
+    });
+    const callback = vi.fn();
+    const { result, unmount } = renderHook(() => useNuiCallback("buy", callback));
+    let both: Promise<unknown[]>;
+    act(() => {
+      both = Promise.all([result.current[0](), result.current[0]()]);
+    });
+    unmount();
+    await expect(both!).resolves.toEqual(["done", "done"]);
+    expect(signals.every((s) => !s?.aborted)).toBe(true);
+  });
+
+  it("calls back for the latest call only", async () => {
+    const ends: ((body: string) => void)[] = [];
+    vi.stubGlobal("fetch", () => new Promise((r) => ends.push((body) => r(reply(200, body)))));
+    const callback = vi.fn();
+    const { result } = renderHook(() => useNuiCallback("get", callback));
+    let first: Promise<unknown>, second: Promise<unknown>;
+    act(() => {
+      first = result.current[0]();
+      second = result.current[0]();
+    });
+    await act(async () => {
+      ends[1]('"new"');
+      ends[0]('"old"');
+      await Promise.all([first, second]);
+    });
+    expect(callback.mock.calls).toEqual([["new"]]);
+    expect(result.current[1].loading).toBe(false);
+  });
+});
+
 describe("useSendNui", () => {
   it("reports an HTTP error", async () => {
     vi.stubGlobal("fetch", async () => reply(404));
@@ -199,18 +238,14 @@ describe("useSendNui", () => {
     expect(signals.every((s) => !s?.aborted)).toBe(true);
   });
 
-  it("stays loading until the last pending send ends", async () => {
+  it("follows the latest send: an older one that never answers does not keep it loading", async () => {
     const ends: (() => void)[] = [];
     vi.stubGlobal("fetch", () => new Promise((r) => ends.push(() => r(reply(200)))));
     const { result } = renderHook(() => useSendNui("a"));
-    let first: Promise<void>, second: Promise<void>;
+    let second: Promise<void>;
     act(() => {
-      first = result.current[0]();
+      void result.current[0]();
       second = result.current[0]();
-    });
-    await act(async () => {
-      ends[0]();
-      await first;
     });
     expect(result.current[1].loading).toBe(true);
     await act(async () => {

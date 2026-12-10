@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 /**
  * The resource whose NUI callbacks this page calls, read on every call.
@@ -59,8 +59,8 @@ export function useNuiEvent<T = unknown>(
   const savedHandler = useRef<NuiEventHandler<T>>(handler);
   const savedOptions = useRef(options);
 
-  // before the effect below: it reads both on mount
-  useEffect(() => {
+  // a layout effect: the refs are current before any effect of this commit reads them
+  useLayoutEffect(() => {
     savedHandler.current = handler;
     savedOptions.current = options;
   });
@@ -186,10 +186,10 @@ export function useNuiCallback<T = unknown, D = unknown>(
   const callbackRef = useRef(callback);
   const optionsRef = useRef(options);
   const mountedRef = useRef(true);
-  const abortControllerRef = useRef<AbortController | null>(null);
+  const latestRef = useRef(0);
 
   // an inline callback or options object is a new value on every render: the returned function must not change with it
-  useEffect(() => {
+  useLayoutEffect(() => {
     callbackRef.current = callback;
     optionsRef.current = options;
   });
@@ -198,37 +198,29 @@ export function useNuiCallback<T = unknown, D = unknown>(
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      abortControllerRef.current?.abort();
     };
   }, []);
 
+  // No request is aborted: Lua may already be running it. The latest call owns the state and the callback,
+  // an older one only settles its own promise
   const fetch = useCallback(
     async (data?: D): Promise<T> => {
-      abortControllerRef.current?.abort();
-      const controller = new AbortController();
-      abortControllerRef.current = controller;
-
+      const call = ++latestRef.current;
+      const owns = () => mountedRef.current && call === latestRef.current;
       if (mountedRef.current) {
         setState({ loading: true, error: null });
       }
 
       try {
-        const result = await fetchNui<T, D>(eventName, data, {
-          ...optionsRef.current,
-          signal: controller.signal,
-        });
-
-        if (!controller.signal.aborted && mountedRef.current) {
+        const result = await fetchNui<T, D>(eventName, data, optionsRef.current);
+        if (owns()) {
           callbackRef.current(result);
           setState({ loading: false, error: null });
         }
         return result;
       } catch (err) {
-        if (controller.signal.aborted) {
-          throw err;
-        }
         const error = err instanceof Error ? err : new Error(String(err));
-        if (mountedRef.current) {
+        if (owns()) {
           setState({ loading: false, error });
         }
         throw error;
@@ -273,10 +265,10 @@ export function useSendNui<D = unknown>(
   });
 
   const mountedRef = useRef(true);
-  const pendingRef = useRef(0);
+  const latestRef = useRef(0);
   const optionsRef = useRef(options);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     optionsRef.current = options;
   });
 
@@ -287,10 +279,12 @@ export function useSendNui<D = unknown>(
     };
   }, []);
 
-  // Every send is delivered: none is aborted by a later send or by unmounting ("close", then the UI unmounts)
+  // Every send is delivered: none is aborted by a later send or by unmounting ("close", then the UI unmounts).
+  // The latest send owns the state, so an older one that never answers cannot keep it loading
   const send = useCallback(
     async (data?: D): Promise<void> => {
-      pendingRef.current += 1;
+      const call = ++latestRef.current;
+      const owns = () => mountedRef.current && call === latestRef.current;
       if (mountedRef.current) {
         setState({ loading: true, error: null });
       }
@@ -311,15 +305,13 @@ export function useSendNui<D = unknown>(
             throw new Error(`NUI request failed: ${eventName} (${response.status})`);
           }
         }
-        pendingRef.current -= 1;
-        if (mountedRef.current) {
-          setState({ loading: pendingRef.current > 0, error: null });
+        if (owns()) {
+          setState({ loading: false, error: null });
         }
       } catch (err) {
-        pendingRef.current -= 1;
         const error = err instanceof Error ? err : new Error(String(err));
-        if (mountedRef.current) {
-          setState({ loading: pendingRef.current > 0, error });
+        if (owns()) {
+          setState({ loading: false, error });
         }
         throw error;
       }
