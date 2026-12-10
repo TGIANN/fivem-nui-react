@@ -235,6 +235,16 @@ if (isEnvBrowser()) {
 }
 ```
 
+### getResourceName
+
+The resource `fetchNui`, `useNuiCallback` and `useSendNui` send to, read on every call. The page's own address decides first (`https://cfx-nui-<resource>/...` or `nui://<resource>/...`), so a page shown inside another resource's frame or as a DUI calls its own resource's callbacks without any setup. Elsewhere it falls back to `GetParentResourceName()`.
+
+```tsx
+import { getResourceName } from "fivem-nui-react";
+
+fetch(`https://${getResourceName()}/myCallback`, { method: "POST", body: "{}" });
+```
+
 ---
 
 ## Browser Testing

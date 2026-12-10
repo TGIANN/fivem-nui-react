@@ -1,8 +1,19 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
-const resourceName = (window as any).GetParentResourceName
-  ? (window as any).GetParentResourceName()
-  : "nui-frame-app";
+/**
+ * The resource whose NUI callbacks this page calls, read on every call.
+ * The page's own address names it first (`https://cfx-nui-<resource>/...`, `nui://<resource>/...`): a page shown in
+ * another resource's frame or in a DUI either has no `GetParentResourceName` or one that names the frame's owner, and
+ * a value read once at load would miss a fix applied by the page after this module ran.
+ */
+export function getResourceName(): string {
+  const { hostname, protocol } = window.location;
+  if (hostname.startsWith("cfx-nui-")) return hostname.slice("cfx-nui-".length);
+  if (protocol === "nui:" && hostname !== "game") return hostname;
+  return (window as any).GetParentResourceName
+    ? (window as any).GetParentResourceName()
+    : "nui-frame-app";
+}
 
 // Types
 export interface NuiMessageEvent<T = unknown> {
@@ -101,7 +112,7 @@ export async function fetchNui<T = unknown, D = unknown>(
     return options.mockData as T;
   }
 
-  const response = await fetch(`https://${resourceName}/${eventName}`, {
+  const response = await fetch(`https://${getResourceName()}/${eventName}`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json; charset=UTF-8",
@@ -282,7 +293,7 @@ export function useSendNui<D = unknown>(
           const delay = options?.mockDelay ?? 500;
           await new Promise((resolve) => setTimeout(resolve, delay));
         } else {
-          await fetch(`https://${resourceName}/${eventName}`, {
+          await fetch(`https://${getResourceName()}/${eventName}`, {
             method: "POST",
             headers: {
               "Content-Type": "application/json; charset=UTF-8",
