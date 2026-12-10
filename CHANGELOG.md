@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.4.0](https://github.com/TGIANN/fivem-nui-react/compare/v1.3.1...v1.4.0) (2026-12-10)
+
+
+### New Features
+
+* browser mocks, emitNuiEvent, onNuiEvent, sendNui, fetchNuiRetry, fetchNui timeout and a typed contract ([cca6064](https://github.com/TGIANN/fivem-nui-react/commit/cca606477a46f277bea2913db6a7be92c8c900fe))
+
 ## [1.3.1](https://github.com/TGIANN/fivem-nui-react/compare/v1.3.0...v1.3.1) (2026-12-10)
 
 
